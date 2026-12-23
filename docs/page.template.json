@@ -1,0 +1,119 @@
+{
+ "summary": "A digital copy of an industrial robot arm, learned from measurements, that predicts the torque of all six motors with a {average} match.",
+ "coverAlt": "A six-axis robot arm with apricot links and motors that turn orange under load, on cobalt blue",
+ "dek": "A digital twin is a copy of a machine that you can try things on first. I built one for a KUKA robot arm from published measurements. It predicts what every motor has to do, and says how sure it is.",
+ "figures": [
+  {"value": "{average}", "label": "average match with a recording that the twin had never seen, over all six motors"},
+  {"value": "{published}", "label": "match of the simple model that was published with the measurements"},
+  {"value": "{inRange}", "label": "of the measured torques lie inside the twin's 95% range"},
+  {"value": "6 minutes", "label": "of measurements are enough to build the twin"}
+ ],
+ "matchIntro": "This is one minute of one motor on the measured robot. Find the weight, the friction and the friction at speed that explain it. That is what my program does for all six motors.",
+ "matchNote": "Match compares your line with the measured one. At 100% they are the same, and at 0% yours is no better than a flat line. Each number is the largest torque that this part needs in the minute shown.",
+ "swingIntro": "Swing the arm from one side to the other as fast as you can. Try it on the twin before anyone risks the robot. Folding the arm halfway makes it easier to turn, but that takes time too.",
+ "swingNote": "Each bar shows the most a motor may need, at the upper end of the twin's 95% range, compared with its largest torque in the recordings. Ramp is the share of the time spent on speeding up and slowing down.",
+ "story": [
+  {"heading": "The Problem", "text": "A robot's motors must lift the arm, speed it up and overcome friction. If you know how much torque each motion takes, you can plan faster ones and notice when something wears out. Data sheets do not tell you."},
+  {"heading": "The Measurements", "text": "Researchers at TU Kaiserslautern recorded a KUKA KR 300 for one evening and published the data. I used {recordings} recordings to build the twin and kept the last one to test it."},
+  {"heading": "The Physics", "text": "The twin works out the weight and inertia of every link, friction and a spring that helps to carry the arm. I wrote it in Python."},
+  {"heading": "How Sure It Is", "text": "Many different sets of numbers explain the measurements nearly as well. A random walk collects them in proportion to how likely they are. Together they give a range around every prediction."},
+  {"heading": "Using It", "text": "With the finished twin I looked for the fastest swing of the arm that no motor has to exceed its limits for, even at the upper end of the range."}
+ ],
+ "section": ["What the twin adds up to get the torque of a motor."],
+ "sectionLabels": [
+  ["rigid", "Weight and inertia of every link"],
+  ["friction", "Friction that remembers which way the joint last turned"],
+  ["speed", "Friction that grows with speed"],
+  ["warm", "Less friction as the robot warms up"],
+  ["spring", "A spring at joint 2 that helps to carry the arm"],
+  ["miss", "A range for everything the twin does not know"]
+ ],
+ "results": [
+  {
+   "short": "Accuracy",
+   "heading": "All Six Motors",
+   "chart": "@accuracy",
+   "text": [
+    "These scores are for the last recording, which the twin never saw. A minus means that a flat line would have done better.",
+    "Motor {worstMotor} is the hardest, with {worst}. It carries the whole arm, and the spring that helps it is not described in the data."
+   ]
+  },
+  {
+   "short": "What helped",
+   "heading": "Friction Has a Memory",
+   "chart": "@steps",
+   "text": [
+    "When a joint stops, friction stays pressed against the side it came from. Adding that raised the match from {plain} to {remembers}. The first row is the idea of the published model, but fed with my own speeds.",
+    "Warm-up only adds a little here, because the test recording was made when the robot was already warm."
+   ]
+  },
+  {
+   "short": "Warm-up",
+   "heading": "A Warm Robot Turns More Easily",
+   "chart": "@warm",
+   "text": [
+    "I measured the friction in each recording on its own. In {warmMinutes} minutes, the speed friction of motor 1 fell by {cooler}%.",
+    "Oil gets thinner as it warms up, which is the likely reason. The data has no temperatures to check it with."
+   ]
+  },
+  {
+   "short": "How sure",
+   "heading": "Is 95% Sure Enough?",
+   "chart": "@ranges",
+   "text": [
+    "The measured torque should lie inside the twin's range 95% of the time. Over all moments it does so {inRangeLow} to {inRangeHigh} of the time.",
+    "For motors {stillMotors} the range is too narrow while they stand still. Only {stillLow} fall inside for the worst one. There, friction can hold any torque, and the twin cannot know which."
+   ]
+  },
+  {
+   "short": "Numbers inside",
+   "heading": "Trust the Torque, Not Every Number",
+   "chart": "@numbers",
+   "text": [
+    "I built the twin twice, each time from every other recording. The friction numbers inside should agree within their ranges. In {halvesHonest} of cases they did not, so those ranges are too narrow.",
+    "On a made-up robot with known numbers the same program holds {knownHonest} of them. So the method works, and the likely reason is that the friction of the robot changed between recordings. The twin is good for predicting torque, but not for reading off a single friction value."
+   ]
+  },
+  {
+   "short": "Less data",
+   "heading": "Six Minutes Are Enough",
+   "chart": "@data",
+   "text": [
+    "One recording gives a match of {oneRecording}, and all {recordings} give {allRecordings}. More of the same motions do not help.",
+    "So the limit is not the amount of data. What is left comes from things that the twin leaves out."
+   ]
+  },
+  {
+   "short": "Faster swing",
+   "heading": "Folding the Arm Saves Time",
+   "chart": "@swing",
+   "text": [
+    "With the arm stretched, a cold robot needs {coldStretched} s for the swing. If it folds the arm halfway, it needs {coldBest} s, and {warmBest} s once it is warm.",
+    "Nobody has tried this swing on the robot. The twin only knows motions like those in the recordings, so I kept to their torques and speeds."
+   ]
+  }
+ ],
+ "log": [
+  {"title": "The Prepared Data Was Late", "symptom": "Even a detailed twin missed the torque whenever a joint sped up.", "cause": "The speeds in the prepared data set were half a second behind the torques, because of how they had been smoothed.", "fix": "I now start from the raw measurements and smooth them forward and backward, which adds no delay."},
+  {"title": "Friction Came Out as Zero", "symptom": "The calibration said that there was no friction and that the twin just misses a lot.", "cause": "I scored ten moments a second. That rewarded tiny changes from one moment to the next, and friction hardly changes in that time.", "fix": "It now scores one moment a second."},
+  {"title": "The Search Got Stuck", "symptom": "Two runs of the same calibration gave different friction.", "cause": "There are several good answers, with a poor stretch between them, and the search stayed at the first one.", "fix": "It now starts from several places and follows the slope to the best one."},
+  {"title": "Memory Without Smoothing", "symptom": "Friction with memory made the match worse at every turn.", "cause": "The measured torque is smoothed, but my friction jumped from one side to the other.", "fix": "Both now go through the same smoothing."}
+ ],
+ "testIntro": "{testCount} automated checks run in about {testSeconds} s. These are the main ones.",
+ "tests": [
+  "The work of the motors ends up as energy of the arm.",
+  "Holding a stretched arm takes weight times distance.",
+  "Friction flips only after the joint has moved back a little.",
+  "A joint that stands still keeps its friction.",
+  "Calibration finds the known numbers of a made-up robot.",
+  "Random walks that disagree are noticed.",
+  "Smoothing does not delay the signal."
+ ],
+ "notes": [
+  {"heading": "Where the Numbers Come From", "text": "A script reads every number on this page from saved study results. The torque is measured at the motors, before the gearboxes."},
+  {"heading": "The Measurements", "text": "Weigand, Götz, Ulmen and Ruskowski (2022), TU Kaiserslautern, DOI 10.26204/data/5, license CC BY-SA 4.0. The minute shown here is smoothed and shortened, and shared under the same license."},
+  {"heading": "What Is Left Out", "text": "The twin does not know the temperature, and it was only tested on one robot without a load. I did not measure anything myself."},
+  {"heading": "References", "text": "Dahl (1968), friction with memory. Kennedy and O'Hagan (2001), calibration of computer models. Haario and others (2001), adaptive random walks."}
+ ],
+ "run": "# From the repository folder\npip install -r requirements.txt\npython3 -m pytest\n\n# Download the measurements, see README.md.\n# Every study, about an hour, or name one\npython3 scripts/run_study.py <raw_data folder>\n\n# Then, for this page's data\npython3 tools/export_web_data.py <site page folder> <site projects.json>"
+}
