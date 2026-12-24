@@ -118,22 +118,28 @@ def saved_twins(path, draws):
     ]
 
 
-def swing_torques(twins, swing, minutes):
+def motion_torques(twins, motion):
     """Expected torque of every motor and how far off it may be, 95% of the time."""
-    motion, counted = motion_of(swing, minutes)
     expected, margin = [], []
     for calibrated in twins:
-        rate = motion.rates_deg[counted, calibrated.twin.joint]
+        rate = motion.rates_deg[:, calibrated.twin.joint]
         draws, sizes = [], []
         for position, coefficients in zip(
             calibrated.positions, calibrated.coefficients, strict=True
         ):
             shape, miss = unpack(position)
-            draws.append((calibrated.twin.matrix(motion, shape) @ coefficients)[counted])
+            draws.append(calibrated.twin.matrix(motion, shape) @ coefficients)
             sizes.append(miss.size(rate))
         expected.append(np.mean(draws, axis=0))
         margin.append(1.96 * np.sqrt(np.var(draws, axis=0) + np.mean(np.square(sizes), axis=0)))
-    return np.array(expected).T, np.array(margin).T, motion.rates_deg[counted]
+    return np.array(expected).T, np.array(margin).T
+
+
+def swing_torques(twins, swing, minutes):
+    """The same for the swing that counts, with the speeds of the motors."""
+    motion, counted = motion_of(swing, minutes)
+    expected, margin = motion_torques(twins, motion)
+    return expected[counted], margin[counted], motion.rates_deg[counted]
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,7 @@ python3 scripts/run_study.py <folder with raw_data> [study ...]
 import json
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import astuple
 from pathlib import Path
 
@@ -16,21 +17,26 @@ sys.path.insert(0, str(ROOT))
 
 from twin import gears  # noqa: E402
 from twin.calibrate import (  # noqa: E402
+    STANDING,
     Posterior,
     calibrate,
     climb,
     unpack,
 )
 from twin.friction import Shape  # noqa: E402
+from twin.masses import possible_arm  # noqa: E402
 from twin.model import JointTwin, Motion, Parts, all_twins  # noqa: E402
 from twin.recordings import STEP, TWO_SIDED, load_all  # noqa: E402
 from twin.robot import LINKS  # noqa: E402
 from twin.swing import Limits, fastest, saved_twins, swing_torques  # noqa: E402
 
 LEVELS = (0.5, 0.8, 0.9, 0.95, 0.99)
-STANDING = 0.5  # deg/s below which a joint counts as standing still
+WALK_STEPS = 6000
+CORES = 2
 COLD, WARM = 0, 150  # minutes since the first recording began
 SWING_DRAWS = 20
+ARM_EVERY = 7  # samples are plenty for the masses
+WRIST_STIFFNESS = 2e5  # Nm/rad, assumed, because the wrist has no second encoder
 EXCERPT_START, EXCERPT_LENGTH = 30, 60  # s
 
 
@@ -77,13 +83,21 @@ def coverage(measured, draws, rate_deg):
     return out
 
 
+def calibrate_one(evening, twin):
+    random = np.random.default_rng([1, twin.joint])
+    return calibrate(twin, evening.motions, evening.torques, random, steps=WALK_STEPS)
+
+
 def calibration(evening):
     """The full twin, joint by joint, tested on the held-out recording."""
     random = np.random.default_rng(1)
     results, saved = [], {}
-    for twin in evening.twins():
-        found = calibrate(twin, evening.motions, evening.torques, random)
+    twins = evening.twins()
+    with ProcessPoolExecutor(CORES) as pool:
+        calibrated = list(pool.map(calibrate_one, [evening] * len(twins), twins))
+    for twin, found in zip(twins, calibrated, strict=True):
         mean, draws = found.predict(evening.held_out_motion, random)
+        _, narrow_draws = found.narrowed().predict(evening.held_out_motion, random)
         measured = evening.held_out.torques[:, twin.joint]
         rate = evening.held_out_motion.rates_deg[:, twin.joint]
         numbers = np.array(
@@ -96,8 +110,10 @@ def calibration(evening):
                 "torque_range": float(np.ptp(measured)),
                 "moving_miss": float(np.std((measured - mean)[np.abs(rate) > STANDING])),
                 "coverage": coverage(measured, draws, rate),
+                "narrow_coverage": coverage(measured, narrow_draws, rate),
                 "agreement": found.agreement.tolist(),
                 "acceptance": found.acceptance,
+                "wider": found.wider.tolist(),
                 "names": twin.names(),
                 "coefficients": found.coefficients.mean(axis=0).tolist(),
                 "coefficient_spread": found.coefficients.std(axis=0).tolist(),
@@ -157,6 +173,52 @@ def steps(evening):
     save("steps", results)
 
 
+def arm(evening):
+    """A set of link masses that a robot could have, for the simulation in Gazebo."""
+    twins = saved_twins(ROOT / "results" / "calibration.npz", None)
+    motions = [motion.every(ARM_EVERY) for motion in evening.motions]
+    torques = np.column_stack(
+        [np.concatenate([rigid_torque(found, motion) for motion in motions]) for found in twins]
+    )
+    found = possible_arm(motions, torques)
+    softness = [abs(row["softness"]) for row in study_result("gears")]
+    # Motor 1 twists less than its encoders can show, so it gets the stiffer one of the other two.
+    softness[0] = min(softness[1:])
+    stiffness = [
+        *(found.ratios[:TWO_SIDED] / np.deg2rad(softness)),
+        *[WRIST_STIFFNESS] * (LINKS - TWO_SIDED),
+    ]
+    save(
+        "arm",
+        {
+            "bodies": [
+                {
+                    "mass": body.mass,
+                    "center": body.center.tolist(),
+                    "inertia": body.inertia.tolist(),
+                }
+                for body in found.bodies
+            ],
+            "ratios": found.ratios.tolist(),
+            "rotors": found.rotors.tolist(),
+            "counterweight": found.counterweight.tolist(),
+            "stiffness": stiffness,
+            "miss": found.miss.tolist(),
+            "spread": torques.std(axis=0).tolist(),
+        },
+    )
+
+
+def rigid_torque(calibrated, motion):
+    twin = calibrated.twin
+    weights = calibrated.coefficients.mean(axis=0)[: twin.base.shape[1]]
+    return twin.inertial(motion) @ twin.base @ weights
+
+
+def study_result(name):
+    return json.loads((ROOT / "results" / f"{name}.json").read_text())
+
+
 def excerpt(evening):
     """A minute of the held-out recording for the project page, with the twin's torque split into
     weight and inertia, friction, and friction that grows with speed."""
@@ -193,66 +255,68 @@ def kind_of(name):
     return "rigid"
 
 
+RANGES = {"changing": True, "steady": False}  # whether they allow for a robot that changes
+
+
 def halves(evening):
-    """Calibrates on odd and on even recordings, to see whether the error bars cover the difference.
-    Does the same with every miss taken for independent noise."""
-    random = np.random.default_rng(3)
-    results = []
-    for joint in range(LINKS):
-        answers = {}
-        for independent in (False, True):
-            for part in (0, 1):
-                motions, torques = evening.motions[part::2], evening.torques[part::2]
-                twin = JointTwin(joint, evening.motions)
-                twin.learn_load(evening.motions, evening.torques)
-                found = calibrate(
-                    twin, motions, torques, random, chains=2, steps=900, kept=200,
-                    independent=independent,
-                )  # fmt: skip
-                answers[independent, part] = found.coefficients
-        names = twin.names()
-        shown = [index for index, name in enumerate(names) if not name.startswith("mass")]
-        row = {"joint": joint + 1, "names": [names[index] for index in shown]}
-        for independent, label in ((False, "honest"), (True, "independent")):
-            first, second = answers[independent, 0], answers[independent, 1]
-            apart = np.abs(first.mean(axis=0) - second.mean(axis=0))
-            expected = np.hypot(first.std(axis=0), second.std(axis=0))
-            row[label] = (apart / expected)[shown].tolist()
-        results.append(row)
-        print(
-            joint + 1, {k: np.round(v, 1) for k, v in row.items() if k in ("honest",)}, flush=True
-        )
-    save("halves", results)
+    """Calibrates on odd and on even recordings, to see whether the ranges cover the difference."""
+    with ProcessPoolExecutor(CORES) as pool:
+        save("halves", list(pool.map(halves_of_joint, [evening] * LINKS, range(LINKS))))
+
+
+def halves_of_joint(evening, joint):
+    random = np.random.default_rng([3, joint])
+    twin = JointTwin(joint, evening.motions)
+    twin.learn_load(evening.motions, evening.torques)
+    names = twin.names()
+    shown = [index for index, name in enumerate(names) if not name.startswith("mass")]
+    row = {"joint": joint + 1, "names": [names[index] for index in shown]}
+    for label, robot_changes in RANGES.items():
+        first, second = (
+            calibrate(
+                twin, evening.motions[part::2], evening.torques[part::2], random,
+                chains=2, steps=900, kept=200, robot_changes=robot_changes,
+            ).coefficients
+            for part in (0, 1)
+        )  # fmt: skip
+        apart = np.abs(first.mean(axis=0) - second.mean(axis=0))
+        expected = np.hypot(first.std(axis=0), second.std(axis=0))
+        row[label] = (apart / expected)[shown].tolist()
+    print(joint + 1, np.round(row["changing"], 1), np.round(row["steady"], 1), flush=True)
+    return row
 
 
 def known_answer(evening):
     """Replaces the measured torques with ones made by a twin whose numbers are known, with misses
     of the same kind as the measured ones, and checks that calibration finds the numbers again."""
-    random = np.random.default_rng(4)
-    results = []
-    for twin in evening.twins():
-        posterior = Posterior(twin, evening.motions, evening.torques)
-        true_position = climb(posterior, random)
-        true_shape, true_miss = unpack(true_position)
-        true_coefficients = posterior.linear(true_position)[0]
-        made = []
-        for motion in evening.motions:
-            torque = np.zeros((len(motion.minutes), LINKS))
-            size = true_miss.size(motion.rates_deg[:, twin.joint])
-            clean = twin.matrix(motion, true_shape) @ true_coefficients
-            torque[:, twin.joint] = clean + size * wave_noise(len(size), true_miss, random)
-            made.append(torque)
-        row = {"joint": twin.joint + 1, "names": twin.names(), "truth": true_coefficients.tolist()}
-        for independent, label in ((False, "honest"), (True, "independent")):
-            found = calibrate(
-                twin, evening.motions, made, random, chains=2, steps=900, kept=400,
-                independent=independent,
-            )  # fmt: skip
-            low, high = np.quantile(found.coefficients, [0.025, 0.975], axis=0)
-            row[label] = float(np.mean((true_coefficients >= low) & (true_coefficients <= high)))
-        results.append(row)
-        print(twin.joint + 1, row["honest"], row["independent"], flush=True)
-    save("known_answer", results)
+    twins = evening.twins()
+    with ProcessPoolExecutor(CORES) as pool:
+        save("known_answer", list(pool.map(known_answer_of_joint, [evening] * LINKS, twins)))
+
+
+def known_answer_of_joint(evening, twin):
+    random = np.random.default_rng([4, twin.joint])
+    posterior = Posterior(twin, evening.motions, evening.torques)
+    true_position = climb(posterior, random)
+    true_shape, true_miss = unpack(true_position)
+    true_coefficients = posterior.linear(true_position)[0]
+    made = []
+    for motion in evening.motions:
+        torque = np.zeros((len(motion.minutes), LINKS))
+        size = true_miss.size(motion.rates_deg[:, twin.joint])
+        clean = twin.matrix(motion, true_shape) @ true_coefficients
+        torque[:, twin.joint] = clean + size * wave_noise(len(size), true_miss, random)
+        made.append(torque)
+    row = {"joint": twin.joint + 1, "names": twin.names(), "truth": true_coefficients.tolist()}
+    for label, robot_changes in RANGES.items():
+        found = calibrate(
+            twin, evening.motions, made, random, chains=2, steps=900, kept=400,
+            robot_changes=robot_changes,
+        )  # fmt: skip
+        low, high = np.quantile(found.coefficients, [0.025, 0.975], axis=0)
+        row[label] = float(np.mean((true_coefficients >= low) & (true_coefficients <= high)))
+    print(twin.joint + 1, row["changing"], row["steady"], flush=True)
+    return row
 
 
 def wave_noise(count, miss, random):
@@ -344,7 +408,7 @@ def swing(evening):
 STUDIES = {
     study.__name__: study
     for study in (
-        gear_twist, warm_up, steps, recordings_needed, calibration, swing, excerpt, halves,
+        gear_twist, warm_up, steps, recordings_needed, calibration, swing, arm, excerpt, halves,
         known_answer,
     )
 }  # fmt: skip

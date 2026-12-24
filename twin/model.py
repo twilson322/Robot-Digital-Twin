@@ -45,6 +45,18 @@ class Motion:
             rigid=regressor(recording.angles, recording.rates, recording.accelerations),
         )
 
+    def every(self, samples):
+        """The same motion with fewer moments, for fits that need no friction."""
+        kept = slice(None, None, samples)
+        return Motion(
+            self.angles[kept],
+            self.rates_deg[kept],
+            self.accelerations[kept],
+            self.minutes[kept],
+            self.motor_angles,
+            self.rigid[kept],
+        )
+
     def pressed(self, joint, release_deg):
         """Friction's memory at the kept samples, read between stored releases."""
         place = np.interp(np.log(release_deg), np.log(RELEASES), np.arange(len(RELEASES)))

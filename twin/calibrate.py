@@ -12,9 +12,13 @@ that the model can explain.
 
 The torque is linear in most coefficients. Those are integrated out exactly, and the remaining few
 numbers are sampled with an adaptive Metropolis walk (Haario and others, 2001).
+
+Within one recording this is all there is to know. From one recording to the next the robot changes
+a little more than that. So the twin also predicts every recording without having learned from it,
+and its ranges grow until they would have held for the worst of them.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import scipy.linalg
@@ -31,11 +35,14 @@ SAMPLED = (
     "standing_miss",
     "standing_rate",
 )
+MISS_SIZES = [SAMPLED.index("moving_miss"), SAMPLED.index("standing_miss")]
 START = np.array([0.003, 2.0, 50.0, 0.5, 0.2, 1.0, 0.5])
 # Widths of the priors, as standard deviations of each logarithm (of keep / (1 - keep) for keep).
 PRIOR_WIDTH = np.array([1.5, 0.7, 0.5, 1.5, 1.0, 1.0, 0.8])
 SCORED_EVERY = 10  # samples, which makes one second
 WEAK_PRIOR = 1e-6  # keeps the linear solve stable without moving any answer
+STANDING = 0.5  # deg/s below which a joint counts as standing still
+TWO_SIDED_95 = 1.96
 
 
 @dataclass(frozen=True)
@@ -75,39 +82,39 @@ def pack(values):
 class Posterior:
     """How well a set of numbers explains the recordings, with the linear part solved exactly."""
 
-    def __init__(self, twin, motions, torques, independent=False):
+    def __init__(self, twin, motions, torques):
         self.twin, self.motions = twin, motions
         self.torques = [torque[:, twin.joint] for torque in torques]
-        self.independent = independent
         self.center = pack(START)
 
-    def linear(self, position):
+    def squares(self, position):
+        """Normal equations of each recording, with the size of its torques."""
         shape, miss = unpack(position)
-        if self.independent:
-            miss = Miss(0.0, miss.moving, miss.moving, 1.0)
-        columns = len(self.twin.names())
-        gram, pull = np.zeros((columns, columns)), np.zeros(columns)
-        square, log_scale, count = 0.0, 0.0, 0
+        out = []
         for motion, torque in zip(self.motions, self.torques, strict=True):
             scored = motion.scored(self.twin.joint, SCORED_EVERY)
             rate = motion.rates_deg[scored, self.twin.joint]
             stacked = np.column_stack([self.twin.matrix(motion, shape, scored), torque[scored]])
-            white, scale = miss.whiten(stacked, rate)
+            white, log_scale = miss.whiten(stacked, rate)
             design, target = white[:, :-1], white[:, -1]
-            gram += design.T @ design
-            pull += design.T @ target
-            square += target @ target
-            log_scale += scale
-            count += len(target)
-        factor = scipy.linalg.cho_factor(gram + WEAK_PRIOR * np.eye(columns))
+            fixed = log_scale - 0.5 * (target @ target) - 0.5 * len(target) * np.log(2 * np.pi)
+            out.append((design.T @ design, design.T @ target, fixed))
+        return [np.array(part) for part in zip(*out, strict=True)]
+
+    def linear(self, position):
+        gram, pull, fixed = (part.sum(axis=0) for part in self.squares(position))
+        factor = scipy.linalg.cho_factor(gram + WEAK_PRIOR * np.eye(len(pull)))
         mean = scipy.linalg.cho_solve(factor, pull)
-        evidence = (
-            log_scale
-            - np.log(np.diag(factor[0])).sum()
-            - 0.5 * (square - pull @ mean)
-            - 0.5 * count * np.log(2 * np.pi)
-        )
+        evidence = fixed - np.log(np.diag(factor[0])).sum() + 0.5 * (pull @ mean)
         return mean, factor, evidence
+
+    def without_each(self, position):
+        """The linear answer without each recording in turn."""
+        gram, pull, _ = self.squares(position)
+        prior = WEAK_PRIOR * np.eye(pull.shape[1])
+        return np.linalg.solve(
+            gram.sum(axis=0) - gram + prior, (pull.sum(axis=0) - pull)[..., None]
+        )[..., 0]
 
     def __call__(self, position):
         prior = -0.5 * np.sum(((position - self.center) / PRIOR_WIDTH) ** 2)
@@ -156,6 +163,24 @@ def walk(posterior, start, steps, random):
     return trail[steps // 3 :], accepted / steps
 
 
+def widening(posterior, position, answers):
+    """How much wider the moving and the standing range must be to hold 95% of the torques of every
+    recording that the twin had not learned from."""
+    joint = posterior.twin.joint
+    shape, miss = unpack(position)
+    needed = []
+    for motion, torque, answer in zip(posterior.motions, posterior.torques, answers, strict=True):
+        scored = motion.scored(joint, 1)
+        rate = motion.rates_deg[scored, joint]
+        left = np.abs(torque[scored] - posterior.twin.matrix(motion, shape, scored) @ answer)
+        share = left / (TWO_SIDED_95 * miss.size(rate))
+        still = np.abs(rate) < STANDING
+        needed.append(
+            [np.quantile(share[kind], 0.95) if kind.any() else 1.0 for kind in (~still, still)]
+        )
+    return np.maximum(np.max(needed, axis=0), 1.0)
+
+
 def agreement(chains):
     """R-hat of split chains: 1 when every part of every chain tells the same story."""
     halves = np.concatenate([np.stack(np.array_split(c, 2)[:2]) for c in trimmed(chains)])
@@ -179,6 +204,13 @@ class Calibration:
     coefficients: np.ndarray
     agreement: np.ndarray | None = None
     acceptance: float | None = None
+    wider: np.ndarray | None = None  # moving and standing
+
+    def narrowed(self):
+        """The same twin with ranges that were never widened."""
+        positions = self.positions.copy()
+        positions[:, MISS_SIZES] -= np.log(self.wider)
+        return replace(self, positions=positions)
 
     def predict(self, motion, random):
         """Mean, and draws of the true torque with everything that is not known mixed in."""
@@ -192,23 +224,33 @@ class Calibration:
         return np.mean(torques, axis=0), np.array(draws)
 
 
-def calibrate(twin, motions, torques, random, chains=4, steps=1500, kept=80, independent=False):
-    posterior = Posterior(twin, motions, torques, independent)
+def calibrate(twin, motions, torques, random, chains=4, steps=1500, kept=80, robot_changes=True):
+    """Without `robot_changes` the ranges only cover what one unchanging robot leaves open."""
+    posterior = Posterior(twin, motions, torques)
     best = climb(posterior, random)
     walks = [walk(posterior, best, steps, random) for _ in range(chains)]
     trails = [trail for trail, _ in walks]
     together = np.concatenate(trails)
     positions = together[random.choice(len(together), kept, replace=False)]
+
+    answers = posterior.without_each(best)
+    # The jackknife: how far the answers move without one recording shows how far recordings differ.
+    apart = np.sqrt((len(answers) - 1) / len(answers)) * (answers - answers.mean(axis=0))
+    apart *= robot_changes
     coefficients = []
     for position in positions:
         mean, factor, _ = posterior.linear(position)
-        upper = np.triu(factor[0])
-        noise = scipy.linalg.solve_triangular(upper, random.standard_normal(len(mean)))
-        coefficients.append(mean + noise)
+        within = scipy.linalg.solve_triangular(
+            np.triu(factor[0]), random.standard_normal(len(mean))
+        )
+        coefficients.append(mean + within + random.standard_normal(len(answers)) @ apart)
+    wider = widening(posterior, best, answers) if robot_changes else np.ones(2)
+    positions[:, MISS_SIZES] += np.log(wider)
     return Calibration(
         twin,
         positions,
         np.array(coefficients),
         agreement(trails),
         float(np.mean([share for _, share in walks])),
+        wider,
     )

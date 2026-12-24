@@ -33,6 +33,7 @@ STUDIES = (
     "excerpt",
     "halves",
     "known_answer",
+    "gazebo",
 )
 # R2 of the linear model that comes with the data, from its description, in percent.
 PUBLISHED = (80.0, -35.7, -62.3, 49.7, 9.6, 68.7)
@@ -78,6 +79,15 @@ def known_found(results, label):
     return 100 * average([row[label] for row in results.known_answer])
 
 
+def worst_angle(results, label):
+    return max(attempt[label]["worst_angle"] for attempt in results.gazebo["tries"])
+
+
+def hardest_use(results):
+    """Largest share of a torque limit that any motor needed with the twin's help, in percent."""
+    return 100 * max(max(attempt["twin"]["use"]) for attempt in results.gazebo["tries"])
+
+
 def load_results():
     return SimpleNamespace(**{name: study(name) for name in STUDIES})
 
@@ -96,15 +106,23 @@ def check_claims(results):
     few, many = results.recordings_needed[0]["r2"], results.recordings_needed[-1]["r2"]
     require(average(many) - average(few) < 0.3, "more recordings now help")
     require(
-        max(max(row["agreement"]) for row in results.calibration) < 1.1, "the walks do not agree"
+        max(max(row["agreement"]) for row in results.calibration) < 1.05, "the walks do not agree"
     )
     for weather in ("cold", "warm"):
         require(
             results.swing[weather]["best"][0] < results.swing[weather]["stretched"][0] - 0.3,
             "folding the arm no longer helps",
         )
-    require(known_found(results, "honest") > 90, "calibration no longer finds known numbers")
-    require(too_far_apart(results, "honest") > 20, "the two halves of the evening now agree")
+    require(known_found(results, "changing") > 90, "calibration no longer finds known numbers")
+    require(
+        too_far_apart(results, "changing") < 10 < too_far_apart(results, "steady"),
+        "allowing for a robot that changes no longer explains the halves",
+    )
+    require(hardest_use(results) < 100, "a motor exceeds its limit in Gazebo")
+    require(
+        3 * worst_angle(results, "twin") < worst_angle(results, "feedback"),
+        "the twin no longer helps in Gazebo",
+    )
 
 
 def accuracy_table(results):
@@ -187,17 +205,17 @@ def data_table(results):
 
 def numbers_table(results):
     return table(
-        ["Check", "Should be", "My ranges", "If every miss were random"],
+        ["Check", "Should be", "My ranges", "If the robot never changed"],
         [
             [
                 "Made-up robot, share of its true numbers inside the range",
                 "95%",
-                *[percent(known_found(results, kind), 0) for kind in ("honest", "independent")],
+                *[percent(known_found(results, kind), 0) for kind in ("changing", "steady")],
             ],
             [
                 "Twin built twice, share of numbers that disagree",
                 "5%",
-                *[percent(too_far_apart(results, kind), 0) for kind in ("honest", "independent")],
+                *[percent(too_far_apart(results, kind), 0) for kind in ("changing", "steady")],
             ],
         ],
     )
@@ -213,13 +231,27 @@ def swing_table(results):
     return table(["Robot", "Arm stretched", "Arm folded halfway", "Best fold"], rows)
 
 
+def gazebo_table(results):
+    rows = []
+    for key, name in (("cold", "Cold"), ("warm", f"After {results.swing['warm']['minutes']} min")):
+        tries = [attempt for attempt in results.gazebo["tries"] if attempt["weather"] == key]
+        for label, steering in (("feedback", "Feedback alone"), ("twin", "With the twin")):
+            angles = [attempt[label]["worst_angle"] for attempt in tries]
+            use = max(max(attempt[label]["use"]) for attempt in tries)
+            rows.append(
+                [name, steering, f"{average(angles):.2f}°", f"{max(angles):.2f}°"]
+                + [percent(100 * use, 0)]
+            )
+    return table(["Robot", "Steering", "Average error", "Worst error", "Hardest motor"], rows)
+
+
 def numbers_for_text(results):
     calibration = results.calibration
     scores = [row["r2"] for row in calibration]
     plain = average(step_scores(results, "Robot dynamics and simple friction"))
     remembers = average(step_scores(results, "Friction with memory"))
     warm = average(step_scores(results, "Warm-up"))
-    still = {row["joint"]: 100 * row["coverage"]["standing"][RANGE] for row in calibration}
+    still = [100 * row["coverage"]["standing"][RANGE] for row in calibration]
     everywhere = [100 * row["coverage"]["all"][RANGE] for row in calibration]
     cold, hot = results.swing["cold"], results.swing["warm"]
     return {
@@ -230,9 +262,9 @@ def numbers_for_text(results):
         "inRange": percent(average(everywhere), 0),
         "inRangeLow": percent(min(everywhere), 0),
         "inRangeHigh": percent(max(everywhere), 0),
-        "stillLow": percent(min(still.values()), 0),
-        "stillMotors": " and ".join(
-            str(joint) for joint in sorted(sorted(still, key=still.get)[:2])
+        "stillLow": percent(min(still), 0),
+        "stillNarrow": percent(
+            100 * min(row["narrow_coverage"]["standing"][RANGE] for row in calibration), 0
         ),
         "plain": percent(plain),
         "remembers": percent(remembers),
@@ -247,10 +279,26 @@ def numbers_for_text(results):
         "warmBest": f"{hot['best'][0]:.1f}",
         "foldGain": f"{cold['stretched'][0] - cold['best'][0]:.1f}",
         "warmGain": f"{cold['best'][0] - hot['best'][0]:.2f}",
-        "knownHonest": percent(known_found(results, "honest"), 0),
-        "knownSimple": percent(known_found(results, "independent"), 0),
-        "halvesHonest": percent(too_far_apart(results, "honest"), 0),
-        "halvesSimple": percent(too_far_apart(results, "independent"), 0),
+        "knownChanging": percent(known_found(results, "changing"), 0),
+        "knownSteady": percent(known_found(results, "steady"), 0),
+        "halvesChanging": percent(too_far_apart(results, "changing"), 0),
+        "halvesSteady": percent(too_far_apart(results, "steady"), 0),
+        "gazeboTries": str(len(results.gazebo["tries"])),
+        "gazeboFeedback": f"{worst_angle(results, 'feedback'):.1f}",
+        "gazeboTwin": f"{math.ceil(10 * worst_angle(results, 'twin')) / 10:.1f}",
+        "gazeboUse": percent(hardest_use(results), 0),
+        "gazeboPhysics": percent(
+            100
+            * max(
+                miss / spread
+                for miss, spread in zip(
+                    results.gazebo["physics"]["miss"],
+                    results.gazebo["physics"]["spread"],
+                    strict=True,
+                )
+            ),
+            0,
+        ),
         "agreement": f"{max(max(row['agreement']) for row in calibration):.2f}",
     }
 
@@ -355,6 +403,7 @@ def main(site_folder, registry_path):
         "numbers": numbers_table(results),
         "data": data_table(results),
         "swing": swing_table(results),
+        "gazebo": gazebo_table(results),
     }
     write(
         "robot-digital-twin",

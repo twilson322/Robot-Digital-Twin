@@ -58,7 +58,11 @@ def write(slug, site_folder, registry_path, numbers, charts, extra):
     entry = next((project for project in registry["projects"] if project["slug"] == slug), None)
     require(entry, f"{slug} is not in {registry_path}; add its entry first")
     entry.update(
-        {"summary": content["summary"], "coverAlt": content["coverAlt"], "tools": ["Python"]}
+        {
+            "summary": content["summary"],
+            "coverAlt": content["coverAlt"],
+            "tools": ["Python", "Gazebo"],
+        }
     )
     Path(registry_path).write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n")
 
