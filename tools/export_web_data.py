@@ -137,7 +137,7 @@ def accuracy_table(results):
         for row, limit in zip(results.calibration, results.swing["torque_limit"], strict=True)
     ]
     return table(
-        ["Motor", "Match, published model", "Match, my twin", "Typical miss", "Largest torque"],
+        ["Motor", "Match, published model", "Match, my model", "Typical error", "Largest torque"],
         rows,
     )
 
@@ -146,7 +146,7 @@ def steps_table(results):
     names = {
         "Weighted sum": "Weighted sum of angle, speed and acceleration",
         "Robot dynamics and simple friction": "Physics of the arm, simple friction",
-        "Friction with memory": "Friction with memory",
+        "Friction with memory": "Friction that depends on the last movement",
         "Warm-up": "Warm-up",
     }
     rows = []
@@ -205,15 +205,15 @@ def data_table(results):
 
 def numbers_table(results):
     return table(
-        ["Check", "Should be", "My ranges", "If the robot never changed"],
+        ["Check", "Should be", "My ranges", "Assuming that the robot never changes"],
         [
             [
-                "Made-up robot, share of its true numbers inside the range",
+                "Simulated robot, share of its true values inside the range",
                 "95%",
                 *[percent(known_found(results, kind), 0) for kind in ("changing", "steady")],
             ],
             [
-                "Twin built twice, share of numbers that disagree",
+                "Model built twice, share of values that disagree",
                 "5%",
                 *[percent(too_far_apart(results, kind), 0) for kind in ("changing", "steady")],
             ],
@@ -235,7 +235,7 @@ def gazebo_table(results):
     rows = []
     for key, name in (("cold", "Cold"), ("warm", f"After {results.swing['warm']['minutes']} min")):
         tries = [attempt for attempt in results.gazebo["tries"] if attempt["weather"] == key]
-        for label, steering in (("feedback", "Feedback alone"), ("twin", "With the twin")):
+        for label, steering in (("feedback", "Feedback alone"), ("twin", "With the model")):
             angles = [attempt[label]["worst_angle"] for attempt in tries]
             use = max(max(attempt[label]["use"]) for attempt in tries)
             rows.append(
